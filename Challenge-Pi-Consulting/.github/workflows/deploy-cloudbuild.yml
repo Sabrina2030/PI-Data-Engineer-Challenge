@@ -1,0 +1,169 @@
+steps:
+  # ------------------------------------------------------------
+  # 1. Validar estructura del proyecto
+  # ------------------------------------------------------------
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: validate-project-structure
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -e
+
+        REQUIRED_FILES=(
+          "databricks/etl_unificado_to_gcs.py"
+          "airflow/dags/dag_etl_unificado.py"
+          "airflow/dags/dag_bootstrap_unificado_backup.py"
+          "README.md"
+          "requirements.txt"
+        )
+
+        for file in "${REQUIRED_FILES[@]}"; do
+          if [ -f "$file" ]; then
+            echo "OK     $file"
+          else
+            echo "FALTA  $file"
+            exit 1
+          fi
+        done
+
+        echo "Project structure OK"
+
+  # ------------------------------------------------------------
+  # 2. Deploy DAGs a Cloud Composer
+  # ------------------------------------------------------------
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: deploy-airflow-dags
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -e
+
+        echo "Uploading weekly ETL DAG to Composer bucket..."
+
+        gcloud storage cp airflow/dags/dag_etl_unificado.py \
+          gs://${_COMPOSER_BUCKET}/dags/dag_etl_unificado.py
+
+        echo "Uploading bootstrap backup DAG to Composer bucket..."
+
+        gcloud storage cp airflow/dags/dag_bootstrap_unificado_backup.py \
+          gs://${_COMPOSER_BUCKET}/dags/dag_bootstrap_unificado_backup.py
+
+        echo "DAGs uploaded to gs://${_COMPOSER_BUCKET}/dags/"
+
+  # ------------------------------------------------------------
+  # 3. Deploy notebook a Databricks Workspace
+  # ------------------------------------------------------------
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: deploy-databricks-notebook
+    entrypoint: bash
+    secretEnv:
+      - DATABRICKS_TOKEN
+    args:
+      - -c
+      - |
+        set -e
+
+        echo "Creating Databricks workspace directory..."
+
+        curl -sS -X POST "${_DATABRICKS_HOST}/api/2.0/workspace/mkdirs" \
+          -H "Authorization: Bearer $${DATABRICKS_TOKEN}" \
+          -H "Content-Type: application/json" \
+          -d "{\"path\":\"${_DATABRICKS_WORKSPACE_DIR}\"}"
+
+        echo "Encoding notebook..."
+
+        NOTEBOOK_B64=$(base64 -w 0 databricks/etl_unificado_to_gcs.py)
+
+        echo "Importing notebook into Databricks..."
+
+        curl -sS -X POST "${_DATABRICKS_HOST}/api/2.0/workspace/import" \
+          -H "Authorization: Bearer $${DATABRICKS_TOKEN}" \
+          -H "Content-Type: application/json" \
+          -d "{
+            \"path\": \"${_DATABRICKS_WORKSPACE_DIR}/etl_unificado_to_gcs\",
+            \"format\": \"SOURCE\",
+            \"language\": \"PYTHON\",
+            \"content\": \"$${NOTEBOOK_B64}\",
+            \"overwrite\": true
+          }"
+
+        echo "Notebook deployed to ${_DATABRICKS_WORKSPACE_DIR}/etl_unificado_to_gcs"
+
+  # ------------------------------------------------------------
+  # 4. Deploy requirements.txt a Databricks Workspace
+  # ------------------------------------------------------------
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: deploy-databricks-requirements
+    entrypoint: bash
+    secretEnv:
+      - DATABRICKS_TOKEN
+    args:
+      - -c
+      - |
+        set -e
+
+        echo "Encoding requirements.txt..."
+
+        REQUIREMENTS_B64=$(base64 -w 0 requirements.txt)
+
+        echo "Uploading requirements.txt to Databricks Workspace..."
+
+        curl -sS -X POST "${_DATABRICKS_HOST}/api/2.0/workspace/import" \
+          -H "Authorization: Bearer $${DATABRICKS_TOKEN}" \
+          -H "Content-Type: application/json" \
+          -d "{
+            \"path\": \"${_DATABRICKS_WORKSPACE_DIR}/requirements.txt\",
+            \"format\": \"AUTO\",
+            \"content\": \"$${REQUIREMENTS_B64}\",
+            \"overwrite\": true
+          }"
+
+        echo "requirements.txt deployed to ${_DATABRICKS_WORKSPACE_DIR}/requirements.txt"
+
+  # ------------------------------------------------------------
+  # 5. Subir documentación y código como evidencia a GCS
+  # ------------------------------------------------------------
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    id: upload-solution-evidence
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -e
+
+        echo "Uploading solution evidence to GCS..."
+
+        gcloud storage cp README.md \
+          gs://${_SOLUTION_BUCKET}/pi_challenge/solution/README.md
+
+        gcloud storage cp requirements.txt \
+          gs://${_SOLUTION_BUCKET}/pi_challenge/solution/requirements.txt
+
+        gcloud storage cp airflow/dags/dag_etl_unificado.py \
+          gs://${_SOLUTION_BUCKET}/pi_challenge/solution/airflow/dags/dag_etl_unificado.py
+
+        gcloud storage cp airflow/dags/dag_bootstrap_unificado_backup.py \
+          gs://${_SOLUTION_BUCKET}/pi_challenge/solution/airflow/dags/dag_bootstrap_unificado_backup.py
+
+        gcloud storage cp databricks/etl_unificado_to_gcs.py \
+          gs://${_SOLUTION_BUCKET}/pi_challenge/solution/databricks/etl_unificado_to_gcs.py
+
+        echo "Solution evidence uploaded to gs://${_SOLUTION_BUCKET}/pi_challenge/solution/"
+
+availableSecrets:
+  secretManager:
+    - versionName: projects/$PROJECT_ID/secrets/databricks-token/versions/latest
+      env: DATABRICKS_TOKEN
+
+substitutions:
+  _COMPOSER_BUCKET: "TU_BUCKET_DE_COMPOSER"
+  _SOLUTION_BUCKET: "pi-challenge-etl-sabrina"
+  _DATABRICKS_HOST: "https://8259559510799104.4.gcp.databricks.com"
+  _DATABRICKS_WORKSPACE_DIR: "/Users/sabrinarodriguez.s@gmail.com/pi_consulting_challenge"
+
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+serviceAccount: "projects/pi-data-engineering-challenge/serviceAccounts/362815384168-compute@developer.gserviceaccount.com"
